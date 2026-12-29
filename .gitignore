@@ -1,0 +1,26 @@
+# 公開するものだけを指定する（exeと部品、記事データ、作成した資料、旧版は入れない）
+/*
+!/.gitattributes
+!/.gitignore
+!/LICENSE
+!/README.md
+!/source/
+
+# 会社のテンプレートと出力した資料
+*.pptx
+*.potx
+*.potm
+*.pot
+*.thmx
+
+# 一時ファイル
+__pycache__/
+*.pyc
+*.tmp
+*.log
+*.lnk
+
+# OS・同期ソフト
+desktop.ini
+Thumbs.db
+.dropbox*
