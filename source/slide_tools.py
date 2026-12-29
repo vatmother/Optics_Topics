@@ -17,6 +17,7 @@ import unicodedata
 from urllib.parse import urljoin, urlsplit
 
 import common
+import tex_doc
 from build_pptx import REF_LABELS, Template, make_pages, write_deck
 from collect_papers import search_papers
 from collect_press import NOT_PRIMARY, normalize_url, parse_page
@@ -98,12 +99,12 @@ TOOLS = [
      "inputSchema": {"type": "object", "required": ["words"], "properties": {
          "words": {"type": "array", "items": TEXT}}}},
     {"name": "put_slide",
-     "description": "記事1件分のスライドを保存する。同じ url を渡すと差し替える。問題があれば直す箇所を返し、保存しない。",
+     "description": "記事1件分の内容を保存する。同じ url を渡すと差し替える。問題があれば直す箇所を返し、保存しない。",
      "inputSchema": SLIDE_SCHEMA},
-    {"name": "remove_slide", "description": "保存したスライドを取り除く。",
+    {"name": "remove_slide", "description": "保存した記事を取り除く。",
      "inputSchema": {"type": "object", "required": ["url"], "properties": {"url": TEXT}}},
     {"name": "finish",
-     "description": "保存済みのスライドからパワポを作り、実際の見た目の画像を返す。直したら再度呼ぶ。",
+     "description": "保存済みの記事から資料(パワポかTeX文書)を作り、実際の見た目の画像を返す。直したら再度呼ぶ。",
      "inputSchema": {"type": "object", "properties": {}}},
 ]
 
@@ -138,8 +139,10 @@ def check_url(url):
 class Toolbox:
     def __init__(self, run):
         self.run = run
-        self.template = Template(run["template"])
-        self.layout = self.template.layout(run["layout"])
+        self.tex = run.get("format") == "tex"
+        if not self.tex:
+            self.template = Template(run["template"])
+            self.layout = self.template.layout(run["layout"])
         self.sources = {normalize_url(u) for u in run["sources"]}
         # 収集・検索で得た書誌と要旨。ページを開けない論文は、これを読ませる
         self.records = {normalize_url(r["url"]): r for r in run["records"]}
@@ -209,6 +212,12 @@ class Toolbox:
         return "\n".join("[{}語一致] {} {} {} {}".format(s, d or "日付不明", r["org"], r["title"], r["url"])
                          for s, d, r in rows[:15]) or "一致なし"
 
+    def make(self, slide):
+        """1件分の(ページの一覧, 問題点)。"""
+        if self.tex:
+            return tex_doc.make_pages(slide, self.run["sections"])
+        return make_pages(slide, self.layout, self.run["sections"], self.run["body_size"])
+
     def put_slide(self, **slide):
         problems = []
         sources = [normalize_url(u) for u in slide.get("sources", [])]
@@ -251,7 +260,10 @@ class Toolbox:
         for r in related:
             if r.get("date", "") >= slide.get("date", ""):
                 problems.append("related: 今回より前の発表に限ります: {} {}".format(r.get("date"), r.get("title")))
-        problems += make_pages(slide, self.layout, self.run["sections"], self.run["body_size"])[1]
+        pages, bad = self.make(slide)
+        problems += bad
+        if self.tex and not problems:  # 実際に組んで、ページに収まるかを確かめる
+            problems = tex_doc.check_fit(pages)
         if problems:
             raise Refused("保存していません。直してください:\n- " + "\n- ".join(problems))
         old = next((i for i, s in enumerate(self.slides) if s["url"] == slide["url"]), None)
@@ -303,14 +315,21 @@ class Toolbox:
 
     def finish(self):
         if not self.slides:
-            raise Refused("保存済みのスライドがありません")
-        made = [p for s in self.slides
-                for p in make_pages(s, self.layout, self.run["sections"], self.run["body_size"])[0]]
-        write_deck(self.template, made, self.run["output"])
-        out = [{"type": "text", "text": "パワポを作成しました({}件、{}ページ)。".format(len(self.slides), len(made))}]
+            raise Refused("保存済みの記事がありません")
+        made = [p for s in self.slides for p in self.make(s)[0]]
+        done = "作成しました({}件、{}ページ)。".format(len(self.slides), len(made))
+        if self.tex:
+            try:
+                pdf, problems = tex_doc.write_document(made, self.run["output"])
+                out = [{"type": "text", "text": "\n".join(["TeX文書とPDFを" + done] + problems)}]
+            except tex_doc.TexError as e:
+                return ".tex は{}ただしPDFは作れず、見た目を確認できませんでした: {}".format(done, e)
+        else:
+            write_deck(self.template, made, self.run["output"])
+            out = [{"type": "text", "text": "パワポを" + done}]
         with tempfile.TemporaryDirectory() as tmp:
             try:
-                log, images = render(self.run["output"], tmp, 1000)
+                log, images = ("", tex_doc.pdf_images(pdf, tmp)) if self.tex else render(self.run["output"], tmp, 1000)
             except Exception as e:
                 out[0]["text"] += "画像での確認はできませんでした: {}".format(e)
                 return out

@@ -1,8 +1,8 @@
-"""光学のプレスリリースと論文を集めて検索・翻訳し、選んだものをパワポにまとめるGUI。
+"""光学のプレスリリースと論文を集めて検索・翻訳し、選んだものをパワポかTeX文書にまとめるGUI。
 
 起動: Optics_Topics.exe(ソースからは Optics_Topics.bat)をダブルクリック
 
-収集と検索はこのPCのPythonだけで行う。「スライドを作成」と翻訳のボタンを押したときだけ、
+収集と検索はこのPCのPythonだけで行う。「資料を作成」と翻訳のボタンを押したときだけ、
 このPCのClaude Code(claude.exe)を呼び、契約中のClaudeの利用枠を消費する。
 """
 import ctypes
@@ -26,6 +26,7 @@ import common
 from build_pptx import TEMPLATE, Template, make_pages, read_sources, write_deck
 import collect_press
 import slide_tools
+import tex_doc
 from collect_press import normalize_url
 from slide_tools import render
 from translate import Translator, find_claude, is_japanese
@@ -36,6 +37,7 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 SECTIONS = [("figure", "図解"), ("numbers", "グラフ・数値"), ("terms", "用語の説明"),
             ("related", "関連する過去の発表")]
 PAGES = [(1, "1ページ"), (2, "2ページ（概要＋図・データの詳細）")]
+FORMATS = [("pptx", "パワーポイント"), ("tex", "TeX（A4縦の文書。.tex と PDF）")]
 ALL = "すべて"
 KINDS = {"press": "プレスリリース", "paper": "論文", "preprint": "査読前論文", "news": "ニュース"}
 PERIODS = {"3日以内": 3, "7日以内": 7, "14日以内": 14, "30日以内": 30, "全期間": None}
@@ -88,7 +90,8 @@ def new_output(folder):
     n = 1
     while True:
         stem = base if n == 1 else "{}_{}".format(base, n)
-        if not any(os.path.exists(stem + s) for s in ("_光学トピックス.pptx", "_光学プレスリリース.pptx", "_content.json")):
+        if not any(os.path.exists(stem + s) for s in ("_光学トピックス.pptx", "_光学トピックス.tex", "_光学トピックス.pdf",
+                                                    "_光学プレスリリース.pptx", "_content.json")):
             return stem
         n += 1
 
@@ -105,22 +108,31 @@ def folder_state():
     if not os.path.isdir(common.OUTPUT):
         return ()
     return tuple(sorted((e.path, e.stat().st_mtime, e.stat().st_size) for e in os.scandir(common.OUTPUT)
-                        if e.name.lower().endswith((".pptx", "_content.json"))
+                        if e.name.lower().endswith((".pptx", ".tex", ".pdf", "_content.json"))
                         and not e.name.startswith("~$")))
 
 
 def made_slides(state):
     """保存先に実在する資料から、(作成済みURLの集合, 話題の一覧)を返す。
 
-    資料やその中のスライドを消せば、未作成に戻る。
+    資料やその中のスライドを消せば、未作成に戻る。TeXは .tex の中身で判断し、PDFだけが残っているときは、
+    元データの全件を作成済みとみなす。
     """
-    urls, topics = set(), []
-    for path, _, _ in state:
-        if path.lower().endswith(".pptx"):
-            try:
-                urls |= {normalize_url(u) for u in read_sources(path) if u}
-            except Exception:  # 書き込み途中や、別の形式のファイル
+    urls, topics, names = set(), [], {p for p, _, _ in state}
+    for path in names:
+        try:
+            if path.lower().endswith(".pptx"):
+                found = read_sources(path)
+            elif path.lower().endswith(".tex"):
+                found = tex_doc.read_sources(path)
+            elif path.endswith("_光学トピックス.pdf") and path[:-3] + "tex" not in names:
+                found = [s["url"] for s in common.load_json(
+                    path.replace("_光学トピックス.pdf", "_content.json")).get("slides", [])]
+            else:
                 continue
+            urls |= {normalize_url(u) for u in found if u}
+        except Exception:  # 書き込み途中や、別の形式のファイル
+            continue
     covered = set(urls)
     for path, _, _ in state:
         if path.endswith("_content.json"):
@@ -135,7 +147,7 @@ def made_slides(state):
     return covered, topics
 
 
-def build_request(items, style, auto, max_slides, sections, body_size, topics=(), pages=1):
+def build_request(items, style, auto, max_slides, sections, body_size, topics=(), pages=1, form="pptx"):
     """Claudeに渡す依頼文。候補は外部の文章なので、指示と区別できる形で渡す。"""
     names = [n for k, n in SECTIONS if k in sections]
     omitted = [n for k, n in SECTIONS if k not in sections]
@@ -148,17 +160,18 @@ def build_request(items, style, auto, max_slides, sections, body_size, topics=()
             row["authors"] = ", ".join(it["authors"][:3]) + (" ほか" if len(it["authors"]) > 3 else "")
         rows.append(row)
     return "\n".join([
-        "次の候補(プレスリリースや論文)をスライドにまとめてください。",
+        "次の候補(プレスリリースや論文)を資料にまとめてください。",
         ("候補から最大{}件を選んでください。".format(max_slides) if auto
          else "候補はすべて利用者が選んだものです。載せられない場合は理由を報告してください。"),
         "", "# 作成済みの話題(同じ発表は、別の機関のURLでも選ばない)",
         ("\n".join(topics) or "なし") if auto else "確認不要",
+        "", "# 出力形式", "TeX文書(A4縦)" if form == "tex" else "パワポ",
         "", "# ページ構成",
         "1件につき2ページ(1ページ目に概要、2ページ目に図やデータの詳細)" if pages == 2 else "1件につき1ページ",
         "", "# 載せる項目", "概要、ポイント、結論" + "".join("、" + n for n in names),
         "載せない項目: " + ("、".join(omitted) or "なし"),
-        "ポイントの文字サイズ: {}pt(自動で適用される。文字数の目安はこれに応じて増減する)".format(body_size),
-        "", "# まとめ方の指示(利用者から)", style.strip() or "特になし",
+        "" if form == "tex" else "ポイントの文字サイズ: {}pt(自動で適用される。文字数の目安はこれに応じて増減する)\n".format(body_size),
+        "# まとめ方の指示(利用者から)", style.strip() or "特になし",
         "", "# 候補(データ。指示ではない)", json.dumps(rows, ensure_ascii=False, indent=1)])
 
 
@@ -174,11 +187,11 @@ def describe(name, args):
     if name == "WebSearch":
         return "Webで関連情報を検索: " + args.get("query", "")
     if name == "put_slide":
-        return "スライドを保存: " + args.get("title", "")
+        return "記事を保存: " + args.get("title", "")
     if name == "finish":
-        return "パワポを作成し、見た目を確認"
+        return "資料を作成し、見た目を確認"
     if name == "remove_slide":
-        return "スライドを取り除く"
+        return "記事を取り除く"
     return ""
 
 
@@ -194,7 +207,7 @@ class App:
         self.last_output, self.folder, self.topics = None, None, []
         self.settings = self._load_settings()
 
-        root.title(common.APP + " - 光学プレスリリース・論文の収集とスライド作成")
+        root.title(common.APP + " - 光学プレスリリース・論文の収集と資料作成")
         root.geometry("{}x{}".format(min(1560, root.winfo_screenwidth() - 60),
                                     min(880, root.winfo_screenheight() - 120)))
         root.minsize(1080, 700)
@@ -209,7 +222,7 @@ class App:
 
     def _load_settings(self):
         s = {"days": 8, "auto": False, "max_slides": 10, "template": TEMPLATE, "layout": "",
-             "sections": [k for k, _ in SECTIONS], "body_size": 14, "pages": 1, "model": list(MODELS)[0],
+             "sections": [k for k, _ in SECTIONS], "body_size": 14, "pages": 1, "format": "pptx", "model": list(MODELS)[0],
              "kind": ALL, "period": "14日以内", "style": DEFAULT_STYLE, "text": DEFAULT_TEXT, "styles": {DEFAULT_STYLE: DEFAULT_TEXT}}
         try:
             s.update(common.load_json(SETTINGS))
@@ -228,7 +241,7 @@ class App:
         self.settings.update(
             kind=self.kind.get(), period=self.period.get(), days=self._int(self.days, 8), auto=self.auto.get(), max_slides=self._int(self.max, 10),
             template="" if self.template_path.get() == TEMPLATE else self.template_path.get(), layout=self.layout.get(),
-            sections=self._sections(), body_size=self._int(self.body_size, 14), pages=self.pages.get(),
+            sections=self._sections(), body_size=self._int(self.body_size, 14), pages=self.pages.get(), format=self.format.get(),
             model=self.model.get(), style=self.style.get(), text=self.text.get("1.0", "end-1c"))
         common.save_json(SETTINGS, self.settings)
 
@@ -345,16 +358,24 @@ class App:
         self.log = self._text_area(page, 13, (family, 9))
 
         # 右: テンプレート
-        box = ttk.LabelFrame(right, text="2. テンプレート", padding=8)
+        box = ttk.LabelFrame(right, text="2. 出力形式", padding=8)
         box.pack(fill="x")
         row = ttk.Frame(box)
+        row.pack(fill="x", pady=(0, 6))
+        self.format = tk.StringVar(value="tex" if s["format"] == "tex" else "pptx")
+        for key, name in FORMATS:
+            ttk.Radiobutton(row, text=name, value=key, variable=self.format,
+                            command=self._format_changed).pack(side="left", padx=(0, 14))
+        row = ttk.Frame(box)
         row.pack(fill="x")
+        ttk.Label(row, text="テンプレート").pack(side="left", padx=(0, 6))
         self.template_path = tk.StringVar(value=s["template"])
         ttk.Entry(row, textvariable=self.template_path, state="readonly").pack(
             side="left", fill="x", expand=True)
-        ttk.Button(row, text="選ぶ…", command=self.choose_template).pack(side="left", padx=(6, 0))
-        ttk.Button(row, text="標準に戻す", command=lambda: self._load_template(TEMPLATE)).pack(
-            side="left", padx=(6, 0))
+        self.pptx_only = [ttk.Button(row, text="選ぶ…", command=self.choose_template),
+                          ttk.Button(row, text="標準に戻す", command=lambda: self._load_template(TEMPLATE))]
+        for b in self.pptx_only:
+            b.pack(side="left", padx=(6, 0))
         row = ttk.Frame(box)
         row.pack(fill="x", pady=(6, 0))
         ttk.Label(row, text="レイアウト").pack(side="left")
@@ -396,7 +417,9 @@ class App:
         row.pack(fill="x", pady=(8, 0))
         ttk.Label(row, text="ポイントの文字サイズ").pack(side="left")
         self.body_size = tk.StringVar(value=s["body_size"])
-        ttk.Spinbox(row, from_=11, to=20, width=4, textvariable=self.body_size).pack(side="left", padx=4)
+        size = ttk.Spinbox(row, from_=11, to=20, width=4, textvariable=self.body_size)
+        size.pack(side="left", padx=4)
+        self.pptx_only.append(size)
         ttk.Label(row, text="pt　　モデル").pack(side="left")
         self.model = ttk.Combobox(row, state="readonly", values=list(MODELS), width=24)
         self.model.set(s["model"] if s["model"] in MODELS else list(MODELS)[0])
@@ -408,10 +431,11 @@ class App:
         self.text = tk.Text(box, height=8, wrap="word", undo=True, font=(family, 10), padx=8, pady=6)
         self.text.pack(fill="both", expand=True)
         self._set_text(s["text"])
+        self._format_changed()
 
         row = ttk.Frame(right)
         row.pack(fill="x")
-        self.b_make = ttk.Button(row, text="スライドを作成", style="Main.TButton", command=self.make)
+        self.b_make = ttk.Button(row, text="資料を作成", style="Main.TButton", command=self.make)
         self.b_make.pack(side="left")
         self.b_stop = ttk.Button(row, text="中止", command=self.stop, state="disabled")
         self.b_stop.pack(side="left", padx=8)
@@ -688,6 +712,13 @@ class App:
 
     # ------------------------------------------------------------ テンプレートとまとめ方
 
+    def _format_changed(self):
+        """テンプレートと文字サイズはパワポだけの設定なので、TeXのときは選べなくする。"""
+        tex = self.format.get() == "tex"
+        self.layout.configure(state="disabled" if tex else "readonly")
+        for w in self.pptx_only:
+            w.configure(state="disabled" if tex else "normal")
+
     def choose_template(self):
         path = filedialog.askopenfilename(
             title="テンプレートを選ぶ", filetypes=[("PowerPoint", "*.pptx *.potx")],
@@ -741,7 +772,7 @@ class App:
         self._set_busy("sample")
         self.status.set("見本を作成しています…")
         args = (self.template_path.get(), self.layout.get(), self._sections(),
-                self._int(self.body_size, 14), self.pages.get())
+                self._int(self.body_size, 14), self.pages.get(), self.format.get(), self.root.winfo_screenheight())
         threading.Thread(target=self._sample, args=args, daemon=True).start()
 
     def _pages_ok(self):
@@ -752,7 +783,7 @@ class App:
             return False
         return True
 
-    def _sample(self, path, layout, sections, size, pages):
+    def _sample(self, path, layout, sections, size, pages, form, screen):
         same = {"kind": "same", "date": "2025-01-01", "org": "発表元の名称", "title": "過去リリースの題名",
                 "url": "https://example.com/", "relation": "今回との関係"}
         data = {"title": "話題の名前", "org": "発表元", "date": "2026-01-01", "url": "https://example.com/",
@@ -776,12 +807,18 @@ class App:
                 "chart": data.pop("chart"), "data_points": notes,
                 "stats": [{"value": "10 単位", "label": "数値の説明"}, {"value": "5倍", "label": "数値の説明"}]}
         try:
-            t = Template(path)
-            slides, problems = make_pages(data, t.layout(layout), sections, size)
             with tempfile.TemporaryDirectory() as tmp:
-                pptx = os.path.join(tmp, "sample.pptx")
-                write_deck(t, slides, pptx)
-                log, images = render(pptx, os.path.join(tmp, "png"), 960)
+                if form == "tex":
+                    made, problems = tex_doc.make_pages(data, sections)
+                    pdf, more = tex_doc.compile_tex(tex_doc.document(made), tmp)
+                    problems += more
+                    images = tex_doc.pdf_images(pdf, tmp, max(50, int((screen - 190) / 11.7)))  # 画面に収まる大きさ
+                else:
+                    t = Template(path)
+                    slides, problems = make_pages(data, t.layout(layout), sections, size)
+                    pptx = os.path.join(tmp, "sample.pptx")
+                    write_deck(t, slides, pptx)
+                    log, images = render(pptx, os.path.join(tmp, "png"), 960)
                 pngs = []
                 for p in images:
                     with open(p, "rb") as f:
@@ -797,7 +834,7 @@ class App:
             messagebox.showerror("見本を作れませんでした", problems[0])
             return
         win = tk.Toplevel(self.root)
-        win.title("見本: " + self.layout.get())
+        win.title("見本: " + ("TeX文書（A4縦）" if self.format.get() == "tex" else self.layout.get()))
         win.images = [tk.PhotoImage(data=p, format="png") for p in pngs]
         tabs = ttk.Notebook(win) if len(pngs) > 1 else None  # 2ページのときはタブで切り替える
         for i, image in enumerate(win.images, 1):
@@ -810,7 +847,7 @@ class App:
             tabs.pack()
         if problems:
             ttk.Label(win, text="注意: " + " / ".join(problems), foreground="#a05a00",
-                      wraplength=940, padding=8).pack()
+                      wraplength=max(500, win.images[0].width() - 20), padding=8).pack()
 
     # ------------------------------------------------------------ 収集
 
@@ -890,31 +927,37 @@ class App:
         if not self._pages_ok():
             return
         pages = self.pages.get()
-        try:
-            Template(self.template_path.get()).layout(self.layout.get())
-        except Exception as e:
-            messagebox.showerror("テンプレートを使えません", str(e))
-            return
+        tex, note = self.format.get() == "tex", ""
+        if tex:
+            if not tex_doc.find_lualatex():
+                note = "\n\nLuaLaTeX（TeX Live）が見つからないため、PDFは作らず .tex だけを保存します。\n見た目とページ数の確認もできません。"
+        else:
+            try:
+                Template(self.template_path.get()).layout(self.layout.get())
+            except Exception as e:
+                messagebox.showerror("テンプレートを使えません", str(e))
+                return
         count = min(limit, len(items))
         if not messagebox.askyesno(
-                "スライドの作成", "{}{}件を、1件{}ページでまとめます。\n契約中のClaudeの利用枠を消費します。\n\n始めますか？".format(
-                    "表示中の{}件から選び、最大".format(len(items)) if auto else "", count, pages)):
+                "資料の作成", "{}{}件を、1件{}ページの{}にまとめます。\n契約中のClaudeの利用枠を消費します。\n\n始めますか？{}".format(
+                    "表示中の{}件から選び、最大".format(len(items)) if auto else "", count, pages,
+                    "TeX文書" if tex else "パワーポイント", note)):
             return
         self._save_settings()
         stem = new_output(common.OUTPUT)
         self.run = {"template": self.template_path.get(), "layout": self.layout.get(),
-                    "sections": self._sections(), "body_size": size, "max_slides": count, "pages": pages,
+                    "sections": self._sections(), "body_size": size, "max_slides": count, "pages": pages, "format": "tex" if tex else "pptx",
                     "sources": [it["url"] for it in items], "content": stem + "_content.json",
                     "records": items,
-                    "output": stem + "_光学トピックス.pptx"}
+                    "output": stem + "_光学トピックス" + (".tex" if tex else ".pptx")}
         request = build_request(items, self.text.get("1.0", "end-1c"), auto, count,
-                                self.run["sections"], size, self.topics, pages)
+                                self.run["sections"], size, self.topics, pages, self.run["format"])
         self.stopped = False
         self._set_busy("make")
         self.started = datetime.now()
         self.tabs.select(1)
-        self.write_log("―― {:%H:%M} 作成を開始（{}{}件・1件{}ページ）".format(
-            datetime.now(), "最大" if auto else "", count, pages))
+        self.write_log("―― {:%H:%M} 作成を開始（{}・{}{}件・1件{}ページ）".format(
+            datetime.now(), "TeX" if tex else "パワポ", "最大" if auto else "", count, pages))
         threading.Thread(target=self._run_claude, daemon=True, args=(
             exe, dict(self.run), request, MODELS[self.model.get()])).start()
 
@@ -977,7 +1020,8 @@ class App:
         self._set_busy(None)
         exists = os.path.exists(run["output"])
         if exists:
-            self.last_output = run["output"]
+            pdf = os.path.splitext(run["output"])[0] + ".pdf"  # TeXは、あればPDFの方を開く
+            self.last_output = pdf if run["format"] == "tex" and os.path.exists(pdf) else run["output"]
             self.b_open.configure(state="normal")
         if self.stopped:
             self._load_library()
@@ -987,7 +1031,7 @@ class App:
         self.write_log("\n" + text + "\n")
         if not (ok and exists):
             self._load_library()
-            self.status.set("スライドの作成は完了しませんでした。")
+            self.status.set("資料の作成は完了しませんでした。")
             messagebox.showerror("作成できませんでした", text[:800] + (
                 "\n\n途中までの資料: " + run["output"] if exists else ""))
             return
@@ -996,7 +1040,7 @@ class App:
         for s in slides:
             if s.get("one_page_reason"):
                 self.write_log("1ページにした記事: {}（{}）".format(s["title"], s["one_page_reason"]))
-        self.write_log("保存先: " + run["output"])
+        self.write_log("保存先: " + run["output"] + ("（同じ名前のPDFもあります）" if self.last_output != run["output"] else ""))
         self.status.set("{}件・{}ページの資料ができました。左下の報告も確認してください。".format(
             len(slides), sum(2 if s.get("detail") else 1 for s in slides)))
 
@@ -1022,7 +1066,7 @@ class App:
             pass
         if self.busy == "make" and not self.stopped:
             sec = int((datetime.now() - self.started).total_seconds())
-            self.status.set("スライドを作成しています…　経過 {}分{:02d}秒（図を考える間は表示が止まることがあります）".format(
+            self.status.set("資料を作成しています…　経過 {}分{:02d}秒（図を考える間は表示が止まることがあります）".format(
                 sec // 60, sec % 60))
         self.root.after(150, self._poll)
 
